@@ -41,6 +41,7 @@ def patch_for(route):
             "provider": provider, "model": model, "reasoningEffort": effort}},
         {"id": "tool-registry-native", "disabled": True},
         {"id": "tool-registry-ptc", "disabled": False},
+        {"id": "agent-team", "config": {"defaultEnabled": True}},
     ]
     if provider == "cctq":
         gateway = {

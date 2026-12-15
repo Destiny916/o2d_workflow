@@ -69,6 +69,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(rows["agent-default-model"]["config"]["reasoningEffort"], level)
             self.assertTrue(rows["tool-registry-native"]["disabled"])
             self.assertFalse(rows["tool-registry-ptc"]["disabled"])
+            self.assertIs(rows["agent-team"]["config"]["defaultEnabled"], True)
             if name != "ds":
                 provider = rows["llm-pi-ai"]["config"]["providers"]["cctq"]
                 self.assertEqual(provider["models"][0]["reasoningEfforts"], {level: level})

@@ -11,6 +11,8 @@ Codex 拆解需求、写任务说明、审查代码和验收。执行器从标�
 
 两条路线均在本次 DSH Headless 调用中使用 PTC 模式。执行器关闭 tool-registry-native 并启用 tool-registry-ptc，模型通过 `run_code` 调用工具。其他 DSH 配置保持原样。
 
+工作流新建根会话时默认开启智能体团队协作（`agent-team.defaultEnabled: true`），允许按需使用共享任务板和子智能体。子智能体共用工作目录，可能增加 token 开销。续跑沿用已保存的选择，已有会话可在 DSH 的模型菜单中切换「智能体团队协作」。
+
 ## 运行
 
 使用 Linux、Python 3.12 标准库、Zstandard CLI 和已构建的 DSH 0.3.0-rc.2。默认上级目录为 DSH 根目录，可用 `DSH_ROOT` 指定其他源码目录。用 `O2D_NODE` 指定 Node 可执行文件，默认优先用 NVM 的 24.22.3，再查 PATH。使用 DSH 的托管凭据和现有 Headless 配置，调用时叠加临时配置。请先确认工作目录及本机配置可信，并在 DSH 配好表中的凭据。
