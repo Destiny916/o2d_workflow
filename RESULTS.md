@@ -20,8 +20,8 @@ Token 取自 DSH 各 step_end 上报字段，服务对缓存等项目的统计�
 
 第二阶段将 workflow 的会话持久化 root 改为 `$DSH_HOME/sessions`，默认值为 `~/.dsh/sessions`，保留原工作目录并使用 DSH 原生 Session ID。日志使用 DSH 的默认 Zstandard 格式；成本与路由日志仍保存在独立的 `~/.local/state/o2d/`。
 
-2026-12-15 更新后的 DeepSeek worker 连续执行两轮区间合并与返工，会话 ID 为 `session-bea86201-d72f-47fa-87f9-7642ed5e526e`。该会话出现在 DSH 持久化路径及 `session_projcache` 投影中。随后直接运行 DSH Headless `--session-id`，从同一工作目录续跑只读请求；模型准确复述先前实现和 10 项测试结果。该会话记录在 `/home/wengyikun/.local/state/o2d/phase1-2bffl18p` 工作目录下，Web 侧属于 Ungrouped 分组。
+2026-12-15 更新后的 DeepSeek worker 连续执行两轮区间合并与返工。该会话出现在 DSH 持久化路径及 `session_projcache` 投影中。随后直接运行 DSH Headless `--session-id`，从同一工作目录续跑只读请求；模型准确复述先前实现和 10 项测试结果。测试工作目录在 DSH 项目归属之外，因此按 DSH 的分组逻辑应出现在 Ungrouped。
 
-用 Astra High 接管同一会话，增加生成器单次迭代测试。记录的 Session ID 为 `session-5c7e3a6a-ef7e-45a8-a06d-48449ef91084`，路由校验确认模型和 high 档位。监督者从空环境独立复跑后，11 项测试全部通过。Astra 有一次读取不存在路径的工具调用，随后恢复并完成任务。
+用 Astra High 接管同一目录的工作，创建新的 DSH Session，增加生成器单次迭代测试。路由校验确认模型和 high 档位。监督者从空环境独立复跑后，11 项测试全部通过。Astra 有一次读取不存在路径的工具调用，随后恢复并完成任务。
 
-更新后的 workflow 离线回归测试共 9 项通过。会话持久化与模型配置保持分开。共享 root 让新会话出现在 DSH Web 会话列表和 Headless CLI 共用的会话库中。旧版独立存储中的 Session ID 不会自动显示在 DSH 会话列表。
+更新后的 workflow 离线回归测试共 9 项通过。会话持久化与模型配置保持分开。共享 root 让新会话进入 DSH 持久化与 session projection。Workspace Browser 把没有归入已注册 Workspace 的 Session 放在 Ungrouped 分组中；本次读取了 UI 组件和分组规则，未连接实际浏览器确认当前界面。旧版独立存储中的 Session ID 不会自动显示在 DSH 会话列表。
