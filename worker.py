@@ -1,5 +1,7 @@
 """Run one supervised turn in the DSH session store shared with Web."""
 import argparse
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,10 +14,10 @@ import time
 
 ROUTES = {
     "ds": ("deepseek-official", "deepseek-flash", "max"),
-    "sol": ("cctq", "gpt-6.2-sol", "xhigh"),
     "astra": ("cctq", "gpt-6.3-astra", "high"),
 }
 STATE = Path.home() / ".local/state/o2d"
+THREAD_MAP = STATE / "codex-dsh-sessions"
 
 
 def dsh_home():
@@ -83,8 +85,8 @@ def summarize(events, code, timeout, resume):
                 steps=len(steps), usage=totals, answer=final.get("text", ""))
 
 
-def verify_route(store, route, cwd, sid):
-    """Check the saved request settings, including any changes during a session."""
+def verify_route(store, route, cwd, sid, turn):
+    """Check the effective model for every response in this particular DSH turn."""
     if not sid or not all(c.isalnum() or c in "-_" for c in sid):
         return False
     for path in store.glob(f"*/{sid}/session.v4.jsonl*"):
@@ -101,20 +103,67 @@ def verify_route(store, route, cwd, sid):
             meta = json.loads(next(lines, "{}"))
             if meta.get("cwd") != str(cwd) or meta.get("id") != sid:
                 continue
-            seen = False
+            effective = None
+            active = seen = False
             for line in lines:
                 record = json.loads(line)
-                if record.get("type") == "request/header":
+                kind = record.get("type")
+                if kind == "turn/start":
+                    active = record["data"]["turn"] == turn
+                elif kind == "request/header":
                     config = record["data"]["header"]["config"]
                     keys = ("provider", "model", "reasoningEffort")
-                    if tuple(config.get(k) for k in keys) != ROUTES[route]:
+                    effective = tuple(config.get(k) for k in keys)
+                    if active and effective != ROUTES[route]:
+                        return False
+                elif active and kind == "assistant/message":
+                    if effective != ROUTES[route]:
                         return False
                     seen = True
-            return seen
+                elif active and kind == "turn/end":
+                    return seen and record["data"]["turn"] == turn
+            return False
         finally:
             if path.suffix != ".zstd":
                 handle.close()
     return False
+
+
+def thread_key(thread_id):
+    """Hash a private Codex conversation identifier for local mapping."""
+    return hashlib.sha256(thread_id.encode()).hexdigest()
+
+
+def thread_mapping(thread_id):
+    """Return the local file that binds one Codex conversation to its DSH Session."""
+    return THREAD_MAP / f"{thread_key(thread_id)}.json"
+
+
+def load_thread_session(thread_id, cwd):
+    """Load a thread's session only when its working directory and DSH home match."""
+    path = thread_mapping(thread_id)
+    if not path.exists():
+        return None
+    binding = json.loads(path.read_text())
+    expected = {"cwd": str(cwd), "dshHome": str(dsh_home())}
+    if any(binding.get(key) != value for key, value in expected.items()):
+        raise ValueError("This Codex conversation is bound to a different cwd or DSH_HOME")
+    sid = binding["session"]
+    if not isinstance(sid, str) or not sid or not all(c.isalnum() or c in "-_" for c in sid):
+        raise ValueError("Invalid DSH session binding")
+    return sid
+
+
+def save_thread_session(thread_id, cwd, sid):
+    """Atomically store the DSH Session associated with a Codex conversation."""
+    THREAD_MAP.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = thread_mapping(thread_id)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps({
+        "cwd": str(cwd), "dshHome": str(dsh_home()), "session": sid,
+    }))
+    temporary.replace(path)
+    path.chmod(0o600)
 
 
 def run(route, cwd, task, resume=None, timeout=600):
@@ -159,21 +208,40 @@ def run(route, cwd, task, resume=None, timeout=600):
                 events.append(event)
                 print(json.dumps(event, ensure_ascii=False), file=log)
     result = summarize(events, proc.returncode, expired, resume)
-    verified = (events[0].get("cwd") == str(cwd)
-                and verify_route(session_store(), route, cwd, result["session"]))
+    turns = [e["turn"] for e in events if e.get("phase") == "turn_start"]
+    verified = (events[0].get("cwd") == str(cwd) and len(turns) == 1
+                and verify_route(session_store(), route, cwd, result["session"], turns[0]))
     result["completed"] &= verified
     result.update(route=route, seconds=elapsed, directory=str(out), verified=verified)
     (out / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))
     return result
 
 
+def dispatch(route, cwd, task, resume=None, timeout=600):
+    """Serialize work per Codex thread and never adopt another thread's session."""
+    thread_id = os.environ.get("CODEX_THREAD_ID")
+    if not thread_id:
+        return run(route, cwd, task, resume, timeout)
+    cwd = cwd.resolve(strict=True)
+    THREAD_MAP.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with thread_mapping(thread_id).with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        bound = load_thread_session(thread_id, cwd)
+        if resume is not None and resume != bound:
+            raise ValueError("--resume does not match this Codex conversation's DSH Session")
+        result = run(route, cwd, task, bound, timeout)
+        if bound is None:
+            save_thread_session(thread_id, cwd, result["session"])
+        return result
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("route", choices=ROUTES)
     parser.add_argument("--cwd", type=Path, required=True)
-    parser.add_argument("--resume")
+    parser.add_argument("--resume", help="explicit DSH Session ID (manual runs without a Codex thread)")
     parser.add_argument("--timeout", type=int, default=600)
     a = parser.parse_args()
-    result = run(a.route, a.cwd, sys.stdin.read(), a.resume, a.timeout)
+    result = dispatch(a.route, a.cwd, sys.stdin.read(), a.resume, a.timeout)
     print(json.dumps(result, ensure_ascii=False))
     sys.exit(0 if result["completed"] else 1)

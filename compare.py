@@ -29,6 +29,6 @@ def compare(routes):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--route", action="append", choices=ROUTES)
+    parser.add_argument("--route", action="append", choices=ROUTES, required=True)
     args = parser.parse_args()
-    raise SystemExit(0 if compare(dict.fromkeys(args.route or ROUTES)) else 1)
+    raise SystemExit(0 if compare(dict.fromkeys(args.route)) else 1)

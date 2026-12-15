@@ -25,3 +25,7 @@ Token 取自 DSH 各 step_end 上报字段，服务对缓存等项目的统计�
 用 Astra High 接管同一目录的工作，创建新的 DSH Session，增加生成器单次迭代测试。路由校验确认模型和 high 档位。监督者从空环境独立复跑后，11 项测试全部通过。Astra 有一次读取不存在路径的工具调用，随后恢复并完成任务。
 
 更新后的 workflow 离线回归测试共 9 项通过。会话持久化与模型配置保持分开。共享 root 让新会话进入 DSH 持久化与 session projection。Workspace Browser 把没有归入已注册 Workspace 的 Session 放在 Ungrouped 分组中；本次读取了 UI 组件和分组规则，未连接实际浏览器确认当前界面。旧版独立存储中的 Session ID 不会自动显示在 DSH 会话列表。
+
+## 按 Codex 会话隔离和交接
+
+2026-12-15，在同一临时目录用两个模拟的 Codex 会话标识调用真实 DSH。第一个标识先让 DeepSeek Max 记住校验词，再由 Astra High 在同一个 DSH 会话复述，结果匹配。第二个标识使用 DeepSeek Max，获得新的 DSH ID，回复未见校验词。三轮都通过当轮模型和档位检查。两个 ID 都出现在共享会话库和列表缓存中。未在 Web 页面目视确认。离线回归共 13 项通过。前文的三模型对测和分开创建接管会话均为历史记录。
