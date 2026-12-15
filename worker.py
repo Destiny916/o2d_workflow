@@ -1,4 +1,4 @@
-"""Run one supervised DSH turn using a named model and a private session store."""
+"""Run one supervised turn in the DSH session store shared with Web."""
 import argparse
 import json
 import os
@@ -18,13 +18,23 @@ ROUTES = {
 STATE = Path.home() / ".local/state/o2d"
 
 
-def patch_for(route, store):
+def dsh_home():
+    """Resolve the same DSH home used by dshHomePath() in profile bundles."""
+    return Path(os.environ.get("DSH_HOME", Path.home() / ".dsh")).expanduser().resolve()
+
+
+def session_store():
+    """Use DSH's shared durable Session root so Web and CLI can find runs."""
+    return dsh_home() / "sessions"
+
+
+def patch_for(route):
     provider, model, effort = ROUTES[route]
     rows = [
         {"id": "credentials", "disabled": False},
         {"id": "session-title-llm", "disabled": True},
         {"id": "session-persistence-jsonl", "config": {
-            "root": str(store), "compression": "none"}},
+            "root": str(session_store())}},
         {"id": "agent-default-model", "config": {
             "provider": provider, "model": model, "reasoningEffort": effort}},
     ]
@@ -75,13 +85,24 @@ def summarize(events, code, timeout, resume):
 
 def verify_route(store, route, cwd, sid):
     """Check the saved request settings, including any changes during a session."""
-    for path in store.glob("*/*/session.v4.jsonl"):
-        with path.open() as stream:
-            meta = json.loads(next(stream, "{}"))
+    if not sid or not all(c.isalnum() or c in "-_" for c in sid):
+        return False
+    for path in store.glob(f"*/{sid}/session.v4.jsonl*"):
+        if path.name not in ("session.v4.jsonl.zstd", "session.v4.jsonl"):
+            continue
+        if path.suffix == ".zstd":
+            text = subprocess.run(["zstd", "-dcq", str(path)], check=True,
+                                  capture_output=True, text=True).stdout
+            lines = iter(text.rstrip("\n").split("\n"))
+        else:
+            handle = path.open()
+            lines = iter(handle)
+        try:
+            meta = json.loads(next(lines, "{}"))
             if meta.get("cwd") != str(cwd) or meta.get("id") != sid:
                 continue
             seen = False
-            for line in stream:
+            for line in lines:
                 record = json.loads(line)
                 if record.get("type") == "request/header":
                     config = record["data"]["header"]["config"]
@@ -90,6 +111,9 @@ def verify_route(store, route, cwd, sid):
                         return False
                     seen = True
             return seen
+        finally:
+            if path.suffix != ".zstd":
+                handle.close()
     return False
 
 
@@ -101,13 +125,14 @@ def run(route, cwd, task, resume=None, timeout=600):
     out = Path(tempfile.mkdtemp(prefix=route + "-", dir=STATE))
     print(f"Run directory: {out}", file=sys.stderr, flush=True)
     patch = out / "route.yml"
-    patch.write_text(json.dumps(patch_for(route, STATE / route), indent=2))
+    patch.write_text(json.dumps(patch_for(route), indent=2))
     args = command() + ["--patch", str(patch), "--permission-mode", "workspace-write",
                         "--approval-policy", "never", "--json"]
     if resume:
         args.extend(["--session-id", resume])
     env = {k: os.environ[k] for k in ("HOME", "PATH", "LANG", "USER", "DSH_HOME",
                                       "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY") if k in os.environ}
+    env["DSH_HOME"] = str(dsh_home())
     env["PATH"] = str(Path(args[0]).parent) + os.pathsep + env["PATH"]
     start = time.monotonic()
     expired = False
@@ -135,7 +160,7 @@ def run(route, cwd, task, resume=None, timeout=600):
                 print(json.dumps(event, ensure_ascii=False), file=log)
     result = summarize(events, proc.returncode, expired, resume)
     verified = (events[0].get("cwd") == str(cwd)
-                and verify_route(STATE / route, route, cwd, result["session"]))
+                and verify_route(session_store(), route, cwd, result["session"]))
     result["completed"] &= verified
     result.update(route=route, seconds=elapsed, directory=str(out), verified=verified)
     (out / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))

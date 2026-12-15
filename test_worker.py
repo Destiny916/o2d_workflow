@@ -41,7 +41,7 @@ class WorkflowTests(unittest.TestCase):
             root = Path(d)
             path = root / "project/s/session.v4.jsonl"
             path.parent.mkdir(parents=True)
-            config = worker.patch_for("ds", root)[3]["config"]
+            config = worker.patch_for("ds")[3]["config"]
             header = {"type": "request/header", "data": {"header": {"config": config}}}
             path.write_text(json.dumps({"id": "s", "cwd": d}) + "\n" + json.dumps(header) + "\n")
             self.assertTrue(worker.verify_route(root, "ds", root, "s"))
@@ -52,11 +52,34 @@ class WorkflowTests(unittest.TestCase):
 
     def test_routes(self):
         for name, level in [("ds", "max"), ("sol", "xhigh"), ("astra", "high")]:
-            rows = {r["id"]: r for r in worker.patch_for(name, "example")}
+            rows = {r["id"]: r for r in worker.patch_for(name)}
             self.assertEqual(rows["agent-default-model"]["config"]["reasoningEffort"], level)
             if name != "ds":
                 provider = rows["llm-pi-ai"]["config"]["providers"]["cctq"]
                 self.assertEqual(provider["models"][0]["reasoningEfforts"], {level: level})
+
+    def test_dsh_session_store(self):
+        self.assertEqual(worker.session_store(), worker.dsh_home() / "sessions")
+        rows = {row["id"]: row for row in worker.patch_for("ds")}
+        self.assertEqual(
+            rows["session-persistence-jsonl"]["config"]["root"],
+            str(worker.session_store()),
+        )
+
+    def test_zstd_dsh_session_verification(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            directory = root / "project" / "s"
+            directory.mkdir(parents=True)
+            config = worker.patch_for("ds")[3]["config"]
+            header = {"type": "request/header", "data": {"header": {"config": config}}}
+            content = json.dumps({"id": "s", "cwd": d}) + "\n" + json.dumps(header) + "\n"
+            compressed = directory / "session.v4.jsonl.zstd"
+            with compressed.open("wb") as output:
+                subprocess.run(["zstd", "-q", "-c"], input=content, text=True,
+                               stdout=output, check=True)
+            self.assertTrue(worker.verify_route(root, "ds", root, "s"))
 
     def test_grader_rejects_empty_solution(self):
         result = grade.check(lambda jobs, workers: [])
