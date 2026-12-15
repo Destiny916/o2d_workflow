@@ -67,6 +67,8 @@ class WorkflowTests(unittest.TestCase):
         for name, level in [("ds", "max"), ("astra", "high")]:
             rows = {r["id"]: r for r in worker.patch_for(name)}
             self.assertEqual(rows["agent-default-model"]["config"]["reasoningEffort"], level)
+            self.assertTrue(rows["tool-registry-native"]["disabled"])
+            self.assertFalse(rows["tool-registry-ptc"]["disabled"])
             if name != "ds":
                 provider = rows["llm-pi-ai"]["config"]["providers"]["cctq"]
                 self.assertEqual(provider["models"][0]["reasoningEfforts"], {level: level})
@@ -76,22 +78,74 @@ class WorkflowTests(unittest.TestCase):
                 patch.object(worker, "THREAD_MAP", Path(d) / "mapping"), \
                 patch.dict(os.environ, CODEX_THREAD_ID="a"):
             cwd = Path(d)
-            run.return_value = {"session": "session-a"}
+            run.return_value = {"session": "session-a", "completed": True}
             worker.dispatch("ds", cwd, "start")
             run.assert_called_once_with("ds", cwd, "start", None, 600)
-            worker.dispatch("astra", cwd, "take over")
-            run.assert_called_with("astra", cwd, "take over", "session-a", 600)
+            with self.assertRaises(ValueError):
+                worker.dispatch("astra", cwd, "take over", review="  ")
+            self.assertEqual(run.call_count, 1)
+            worker.dispatch("astra", cwd, "take over", review="fix the bug")
+            args = run.call_args.args
+            self.assertEqual(args[:2], ("astra", cwd))
+            self.assertIn("take over", args[2])
+            self.assertIn("fix the bug", args[2])
+            self.assertEqual(args[3:], ("session-a", 600))
+            with self.assertRaises(ValueError):
+                worker.dispatch("astra", cwd, "again", review="fix another bug")
+            self.assertEqual(run.call_count, 2)
             with self.assertRaises(ValueError):
                 worker.dispatch("ds", cwd, "wrong", "session-b")
             os.environ["CODEX_THREAD_ID"] = "b"
             with self.assertRaises(ValueError):
                 worker.dispatch("ds", cwd, "wrong", "session-a")
             self.assertEqual(run.call_count, 2)
-            run.return_value = {"session": "session-b"}
+            run.return_value = {"session": "session-b", "completed": True}
             worker.dispatch("ds", cwd, "start again")
             run.assert_called_with("ds", cwd, "start again", None, 600)
             self.assertEqual(worker.load_thread_session("a", cwd), "session-a")
             self.assertEqual(worker.load_thread_session("b", cwd), "session-b")
+
+    def test_first_dispatch_cannot_skip_deepseek(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(worker, "run") as run, \
+                patch.object(worker, "THREAD_MAP", Path(d) / "mapping"), \
+                patch.dict(os.environ, CODEX_THREAD_ID="fresh"):
+            with self.assertRaisesRegex(ValueError, "completed DeepSeek"):
+                worker.dispatch("astra", Path(d), "first task", review="anticipated issue")
+            run.assert_not_called()
+            self.assertFalse(worker.thread_mapping("fresh").exists())
+
+    def test_old_mapping_has_no_astra_eligibility(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(worker, "run") as run, \
+                patch.object(worker, "THREAD_MAP", Path(d) / "mapping"), \
+                patch.dict(os.environ, CODEX_THREAD_ID="a"):
+            cwd = Path(d)
+            path = worker.thread_mapping("a")
+            path.parent.mkdir(mode=0o700, parents=True)
+            path.write_text(json.dumps({
+                "cwd": str(cwd), "dshHome": str(worker.dsh_home()), "session": "session-a",
+            }))
+            with self.assertRaises(ValueError):
+                worker.dispatch("astra", cwd, "take over", review="fix the bug")
+            run.assert_not_called()
+
+    def test_new_ds_call_clears_old_eligibility(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(worker, "run") as run, \
+                patch.object(worker, "THREAD_MAP", Path(d) / "mapping"), \
+                patch.dict(os.environ, CODEX_THREAD_ID="a"):
+            cwd = Path(d)
+            worker.save_thread_session("a", cwd, "session-a", True)
+            states = []
+
+            def fake_run(route, directory, task, resume, timeout):
+                states.append(worker.load_thread_binding("a", cwd)["eligible"])
+                return {"session": resume, "completed": False}
+
+            run.side_effect = fake_run
+            worker.dispatch("ds", cwd, "revise")
+            self.assertEqual(states, [False])
+            with self.assertRaises(ValueError):
+                worker.dispatch("astra", cwd, "take over", review="fix the bug")
+            self.assertEqual(run.call_count, 1)
 
     def test_different_directory_or_home_blocks_dispatch(self):
         with tempfile.TemporaryDirectory() as d, patch.object(worker, "run") as run, \
@@ -112,6 +166,15 @@ class WorkflowTests(unittest.TestCase):
             run.assert_called_once_with("ds", Path.cwd(), "manual", None, 600)
             worker.dispatch("ds", Path.cwd(), "manual", "s")
             run.assert_called_with("ds", Path.cwd(), "manual", "s", 600)
+            with self.assertRaises(ValueError):
+                worker.dispatch("astra", Path.cwd(), "manual", review="fix the bug")
+            with self.assertRaises(ValueError):
+                worker.dispatch("astra", Path.cwd(), "manual", "s")
+            worker.dispatch("astra", Path.cwd(), "manual", "s", review="fix the bug")
+            args = run.call_args.args
+            self.assertIn("manual", args[2])
+            self.assertIn("fix the bug", args[2])
+            self.assertEqual(args[3:], ("s", 600))
 
     def test_sol_route_is_not_active(self):
         self.assertNotIn("sol", worker.ROUTES)
