@@ -2,6 +2,8 @@
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -13,7 +15,7 @@ import worker
 def turn_records(turn, *routes):
     records = [{"type": "turn/start", "data": {"turn": turn}}]
     for route in routes:
-        config = worker.patch_for(route)[3]["config"]
+        config = dict(zip(("provider", "model", "reasoningEffort"), route))
         records.append({"type": "request/header", "data": {"header": {"config": config}}})
     records.extend({"type": kind, "data": {"turn": turn}}
                    for kind in ("assistant/message", "turn/end"))
@@ -53,28 +55,36 @@ class WorkflowTests(unittest.TestCase):
             root = Path(d)
             path = root / "project/s/session.v4.jsonl"
             path.parent.mkdir(parents=True)
+            ds = worker.ROUTES["ds"]
+            other = ("fixture", "other", "high")
             path.write_text(json.dumps({"id": "s", "cwd": d}) + "\n"
-                            + turn_records(1, "ds") + turn_records(2, "astra")
-                            + turn_records(3) + turn_records(4, "ds", "astra"))
-            self.assertTrue(worker.verify_route(root, "ds", root, "s", 1))
-            self.assertFalse(worker.verify_route(root, "ds", root, "s", 2))
-            self.assertTrue(worker.verify_route(root, "astra", root, "s", 2))
-            self.assertTrue(worker.verify_route(root, "astra", root, "s", 3))
-            self.assertFalse(worker.verify_route(root, "astra", root, "s", 4))
-            self.assertFalse(worker.verify_route(root, "astra", root, "s", 5))
+                            + turn_records(1, other) + turn_records(2, ds)
+                            + turn_records(3) + turn_records(4, other, ds))
+            self.assertFalse(worker.verify_route(root, "ds", root, "s", 1))
+            self.assertTrue(worker.verify_route(root, "ds", root, "s", 2))
+            self.assertTrue(worker.verify_route(root, "ds", root, "s", 3))
+            self.assertFalse(worker.verify_route(root, "ds", root, "s", 4))
+            self.assertFalse(worker.verify_route(root, "ds", root, "s", 5))
 
-    def test_routes(self):
-        for name, level in [("ds", "max"), ("astra", "high")]:
-            rows = {r["id"]: r for r in worker.patch_for(name)}
-            self.assertEqual(rows["agent-default-model"]["config"]["reasoningEffort"], level)
-            self.assertTrue(rows["tool-registry-native"]["disabled"])
-            self.assertFalse(rows["tool-registry-ptc"]["disabled"])
-            self.assertIs(rows["agent-team"]["config"]["defaultEnabled"], True)
-            if name != "ds":
-                provider = rows["llm-pi-ai"]["config"]["providers"]["cctq"]
-                self.assertEqual(provider["models"][0]["reasoningEfforts"], {level: level})
+    def test_only_deepseek_max_with_ptc_and_teams(self):
+        self.assertEqual(worker.ROUTES, {"ds": ("deepseek-official", "deepseek-flash", "max")})
+        rows = {r["id"]: r for r in worker.patch_for("ds")}
+        self.assertEqual(rows["agent-default-model"]["config"]["reasoningEffort"], "max")
+        self.assertTrue(rows["tool-registry-native"]["disabled"])
+        self.assertFalse(rows["tool-registry-ptc"]["disabled"])
+        self.assertIs(rows["agent-team"]["config"]["defaultEnabled"], True)
+        self.assertNotIn("llm-pi-ai", rows)
 
-    def test_threads_and_takeover(self):
+    def test_dsh_rejects_escalation_before_execution(self):
+        for script, args in [("worker.py", ["astra", "--cwd", "."]),
+                             ("compare.py", ["--route", "astra"])]:
+            with self.subTest(script=script):
+                result = subprocess.run([sys.executable, "-B", str(Path(__file__).with_name(script)), *args],
+                                        input="", capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("invalid choice", result.stderr)
+
+    def test_threads_and_revision(self):
         with tempfile.TemporaryDirectory() as d, patch.object(worker, "run") as run, \
                 patch.object(worker, "THREAD_MAP", Path(d) / "mapping"), \
                 patch.dict(os.environ, CODEX_THREAD_ID="a"):
@@ -82,18 +92,8 @@ class WorkflowTests(unittest.TestCase):
             run.return_value = {"session": "session-a", "completed": True}
             worker.dispatch("ds", cwd, "start")
             run.assert_called_once_with("ds", cwd, "start", None, 600)
-            with self.assertRaises(ValueError):
-                worker.dispatch("astra", cwd, "take over", review="  ")
-            self.assertEqual(run.call_count, 1)
-            worker.dispatch("astra", cwd, "take over", review="fix the bug")
-            args = run.call_args.args
-            self.assertEqual(args[:2], ("astra", cwd))
-            self.assertIn("take over", args[2])
-            self.assertIn("fix the bug", args[2])
-            self.assertEqual(args[3:], ("session-a", 600))
-            with self.assertRaises(ValueError):
-                worker.dispatch("astra", cwd, "again", review="fix another bug")
-            self.assertEqual(run.call_count, 2)
+            worker.dispatch("ds", cwd, "fix one failure")
+            run.assert_called_with("ds", cwd, "fix one failure", "session-a", 600)
             with self.assertRaises(ValueError):
                 worker.dispatch("ds", cwd, "wrong", "session-b")
             os.environ["CODEX_THREAD_ID"] = "b"
@@ -106,16 +106,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(worker.load_thread_session("a", cwd), "session-a")
             self.assertEqual(worker.load_thread_session("b", cwd), "session-b")
 
-    def test_first_dispatch_cannot_skip_deepseek(self):
-        with tempfile.TemporaryDirectory() as d, patch.object(worker, "run") as run, \
-                patch.object(worker, "THREAD_MAP", Path(d) / "mapping"), \
-                patch.dict(os.environ, CODEX_THREAD_ID="fresh"):
-            with self.assertRaisesRegex(ValueError, "completed DeepSeek"):
-                worker.dispatch("astra", Path(d), "first task", review="anticipated issue")
-            run.assert_not_called()
-            self.assertFalse(worker.thread_mapping("fresh").exists())
-
-    def test_old_mapping_has_no_astra_eligibility(self):
+    def test_previous_binding_supports_deepseek_revision(self):
         with tempfile.TemporaryDirectory() as d, patch.object(worker, "run") as run, \
                 patch.object(worker, "THREAD_MAP", Path(d) / "mapping"), \
                 patch.dict(os.environ, CODEX_THREAD_ID="a"):
@@ -124,29 +115,10 @@ class WorkflowTests(unittest.TestCase):
             path.parent.mkdir(mode=0o700, parents=True)
             path.write_text(json.dumps({
                 "cwd": str(cwd), "dshHome": str(worker.dsh_home()), "session": "session-a",
+                "eligible": True,
             }))
-            with self.assertRaises(ValueError):
-                worker.dispatch("astra", cwd, "take over", review="fix the bug")
-            run.assert_not_called()
-
-    def test_new_ds_call_clears_old_eligibility(self):
-        with tempfile.TemporaryDirectory() as d, patch.object(worker, "run") as run, \
-                patch.object(worker, "THREAD_MAP", Path(d) / "mapping"), \
-                patch.dict(os.environ, CODEX_THREAD_ID="a"):
-            cwd = Path(d)
-            worker.save_thread_session("a", cwd, "session-a", True)
-            states = []
-
-            def fake_run(route, directory, task, resume, timeout):
-                states.append(worker.load_thread_binding("a", cwd)["eligible"])
-                return {"session": resume, "completed": False}
-
-            run.side_effect = fake_run
-            worker.dispatch("ds", cwd, "revise")
-            self.assertEqual(states, [False])
-            with self.assertRaises(ValueError):
-                worker.dispatch("astra", cwd, "take over", review="fix the bug")
-            self.assertEqual(run.call_count, 1)
+            worker.dispatch("ds", cwd, "fix one failure")
+            run.assert_called_once_with("ds", cwd, "fix one failure", "session-a", 600)
 
     def test_different_directory_or_home_blocks_dispatch(self):
         with tempfile.TemporaryDirectory() as d, patch.object(worker, "run") as run, \
@@ -167,18 +139,6 @@ class WorkflowTests(unittest.TestCase):
             run.assert_called_once_with("ds", Path.cwd(), "manual", None, 600)
             worker.dispatch("ds", Path.cwd(), "manual", "s")
             run.assert_called_with("ds", Path.cwd(), "manual", "s", 600)
-            with self.assertRaises(ValueError):
-                worker.dispatch("astra", Path.cwd(), "manual", review="fix the bug")
-            with self.assertRaises(ValueError):
-                worker.dispatch("astra", Path.cwd(), "manual", "s")
-            worker.dispatch("astra", Path.cwd(), "manual", "s", review="fix the bug")
-            args = run.call_args.args
-            self.assertIn("manual", args[2])
-            self.assertIn("fix the bug", args[2])
-            self.assertEqual(args[3:], ("s", 600))
-
-    def test_sol_route_is_not_active(self):
-        self.assertNotIn("sol", worker.ROUTES)
 
     def test_dsh_session_store(self):
         self.assertEqual(worker.session_store(), worker.dsh_home() / "sessions")
@@ -189,12 +149,11 @@ class WorkflowTests(unittest.TestCase):
         )
 
     def test_zstd_dsh_session_verification(self):
-        import subprocess
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             directory = root / "project" / "s"
             directory.mkdir(parents=True)
-            content = json.dumps({"id": "s", "cwd": d}) + "\n" + turn_records(1, "ds")
+            content = json.dumps({"id": "s", "cwd": d}) + "\n" + turn_records(1, worker.ROUTES["ds"])
             compressed = directory / "session.v4.jsonl.zstd"
             with compressed.open("wb") as output:
                 subprocess.run(["zstd", "-q", "-c"], input=content, text=True,

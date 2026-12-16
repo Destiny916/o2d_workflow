@@ -14,7 +14,6 @@ import time
 
 ROUTES = {
     "ds": ("deepseek-official", "deepseek-flash", "max"),
-    "astra": ("cctq", "gpt-6.3-astra", "high"),
 }
 STATE = Path.home() / ".local/state/o2d"
 THREAD_MAP = STATE / "codex-dsh-sessions"
@@ -32,7 +31,7 @@ def session_store():
 
 def patch_for(route):
     provider, model, effort = ROUTES[route]
-    rows = [
+    return [
         {"id": "credentials", "disabled": False},
         {"id": "session-title-llm", "disabled": True},
         {"id": "session-persistence-jsonl", "config": {
@@ -43,14 +42,6 @@ def patch_for(route):
         {"id": "tool-registry-ptc", "disabled": False},
         {"id": "agent-team", "config": {"defaultEnabled": True}},
     ]
-    if provider == "cctq":
-        gateway = {
-            "api": "openai-responses", "baseURL": "https://www.cctq.ai/v1",
-            "apiKeyEnv": "CCTQ_API_KEY", "displayName": provider,
-            "models": [{"id": model, "name": model, "reasoningEfforts": {effort: effort}}],
-        }
-        rows.append({"id": "llm-pi-ai", "config": {"providers": {provider: gateway}}})
-    return rows
 
 
 def command():
@@ -142,8 +133,8 @@ def thread_mapping(thread_id):
     return THREAD_MAP / f"{thread_key(thread_id)}.json"
 
 
-def load_thread_binding(thread_id, cwd):
-    """Load a thread's binding only when its cwd and DSH home match."""
+def load_thread_session(thread_id, cwd):
+    """Load a thread's session only when its working directory and DSH home match."""
     path = thread_mapping(thread_id)
     if not path.exists():
         return None
@@ -154,24 +145,16 @@ def load_thread_binding(thread_id, cwd):
     sid = binding["session"]
     if not isinstance(sid, str) or not sid or not all(c.isalnum() or c in "-_" for c in sid):
         raise ValueError("Invalid DSH session binding")
-    binding["eligible"] = binding.get("eligible") is True
-    return binding
+    return sid
 
 
-def load_thread_session(thread_id, cwd):
-    """Load a thread's session only when its working directory and DSH home match."""
-    binding = load_thread_binding(thread_id, cwd)
-    return None if binding is None else binding["session"]
-
-
-def save_thread_session(thread_id, cwd, sid, eligible=False):
+def save_thread_session(thread_id, cwd, sid):
     """Atomically store the DSH Session associated with a Codex conversation."""
     THREAD_MAP.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = thread_mapping(thread_id)
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps({
         "cwd": str(cwd), "dshHome": str(dsh_home()), "session": sid,
-        "eligible": bool(eligible),
     }))
     temporary.replace(path)
     path.chmod(0o600)
@@ -228,37 +211,21 @@ def run(route, cwd, task, resume=None, timeout=600):
     return result
 
 
-def dispatch(route, cwd, task, resume=None, timeout=600, review=None):
+def dispatch(route, cwd, task, resume=None, timeout=600):
     """Serialize work per Codex thread and never adopt another thread's session."""
-    review = review.strip() if isinstance(review, str) else ""
-    if route == "astra":
-        if not review:
-            raise ValueError("Astra requires a non-empty --review")
-        task = f"{task.rstrip()}\n\nCodex review (fix these issues):\n{review}"
     thread_id = os.environ.get("CODEX_THREAD_ID")
     if not thread_id:
-        if route == "astra" and not resume:
-            raise ValueError("Manual Astra requires --resume")
         return run(route, cwd, task, resume, timeout)
     cwd = cwd.resolve(strict=True)
     THREAD_MAP.mkdir(mode=0o700, parents=True, exist_ok=True)
     with thread_mapping(thread_id).with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        binding = load_thread_binding(thread_id, cwd)
-        bound = None if binding is None else binding["session"]
+        bound = load_thread_session(thread_id, cwd)
         if resume is not None and resume != bound:
             raise ValueError("--resume does not match this Codex conversation's DSH Session")
-        if route == "ds":
-            if bound is not None:
-                save_thread_session(thread_id, cwd, bound, False)
-            result = run(route, cwd, task, bound, timeout)
-            save_thread_session(thread_id, cwd, bound or result["session"],
-                                result.get("completed") is True)
-            return result
-        if not binding or not binding["eligible"]:
-            raise ValueError("Astra requires a completed DeepSeek response in this Codex thread")
-        save_thread_session(thread_id, cwd, bound, False)
         result = run(route, cwd, task, bound, timeout)
+        if bound is None:
+            save_thread_session(thread_id, cwd, result["session"])
         return result
 
 
@@ -267,9 +234,8 @@ if __name__ == "__main__":
     parser.add_argument("route", choices=ROUTES)
     parser.add_argument("--cwd", type=Path, required=True)
     parser.add_argument("--resume", help="explicit DSH Session ID (manual runs without a Codex thread)")
-    parser.add_argument("--review", help="Codex review issues that justify an Astra revision")
     parser.add_argument("--timeout", type=int, default=600)
     a = parser.parse_args()
-    result = dispatch(a.route, a.cwd, sys.stdin.read(), a.resume, a.timeout, a.review)
+    result = dispatch(a.route, a.cwd, sys.stdin.read(), a.resume, a.timeout)
     print(json.dumps(result, ensure_ascii=False))
     sys.exit(0 if result["completed"] else 1)
